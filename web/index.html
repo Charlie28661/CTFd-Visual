@@ -23,17 +23,42 @@
     </div>
 
     <div class="controls">
-      <div class="seg" role="group" aria-label="顯示單位">
-        <button type="button" data-mode="team" class="on">隊伍</button>
-        <button type="button" data-mode="user">個人</button>
+      <div class="menu-wrap">
+        <button type="button" class="menu-btn" id="btn-menu" aria-haspopup="true" aria-expanded="false" aria-controls="menu">
+          <span>顯示選項</span><span class="caret" aria-hidden="true">▾</span>
+        </button>
+        <div class="menu" id="menu" hidden>
+          <section class="menu-sec" id="sec-mode">
+            <h3>顯示單位</h3>
+            <div class="seg" role="group" aria-label="顯示單位">
+              <button type="button" data-mode="team" class="on">隊伍</button>
+              <button type="button" data-mode="user">個人</button>
+            </div>
+          </section>
+          <section class="menu-sec" role="group" aria-labelledby="h-filters">
+            <h3 id="h-filters">事件類型</h3>
+            <button type="button" class="opt on" data-filter="platform" aria-pressed="true">
+              <span class="opt-l">平台操作</span><span class="opt-d">瀏覽題目、下載附件、看提示</span>
+            </button>
+            <button type="button" class="opt on" data-filter="traffic" aria-pressed="true">
+              <span class="opt-l">題目連線</span><span class="opt-d">直接連到題目服務的流量</span>
+            </button>
+            <button type="button" class="opt on" data-filter="submit" aria-pressed="true">
+              <span class="opt-l">Flag 提交</span><span class="opt-d">答錯與解出</span>
+            </button>
+          </section>
+          <section class="menu-sec" role="group" aria-labelledby="h-fx">
+            <h3 id="h-fx">首殺效果</h3>
+            <button type="button" class="opt on" id="opt-cine" aria-pressed="true">
+              <span class="opt-l">首殺特寫</span><span class="opt-d">警報、鏡頭推近與擊破動畫</span>
+            </button>
+            <button type="button" class="opt" id="opt-sound" aria-pressed="false">
+              <span class="opt-l">音效</span><span class="opt-d" id="opt-sound-d">警笛、命中與插旗音效</span>
+            </button>
+          </section>
+        </div>
       </div>
-      <div class="chips" role="group" aria-label="事件類型">
-        <button type="button" class="chip on" data-filter="platform" title="瀏覽題目、下載附件、看提示">平台操作</button>
-        <button type="button" class="chip on" data-filter="traffic" title="直接連到題目服務的流量">題目連線</button>
-        <button type="button" class="chip on" data-filter="submit" title="提交 flag（答錯 / 解出）">Flag 提交</button>
-      </div>
-      <button type="button" class="chip on" id="chip-cine" aria-pressed="true" title="有人拿下題目首殺時，播放鏡頭特寫動畫">首殺特寫</button>
-      <button type="button" class="icon-btn" id="btn-full" title="全螢幕">⛶</button>
+      <button type="button" class="icon-btn" id="btn-full" title="全螢幕" aria-label="全螢幕">⛶</button>
       <span class="status" id="status"><i></i><span>連線中…</span></span>
     </div>
   </header>
@@ -54,6 +79,10 @@
         <div class="cine" id="cine" aria-live="polite">
           <div class="bar top"></div>
           <div class="bar bottom"></div>
+          <div class="cine-alert" aria-hidden="true">
+            <div class="alert-tag"><span class="alert-ico">⚠</span>首殺警報</div>
+            <div class="alert-sub">FIRST BLOOD INCOMING</div>
+          </div>
           <div class="cine-cap">
             <span class="cine-tag">首殺 · FIRST BLOOD</span>
             <div class="cine-main" id="cine-main"></div>
