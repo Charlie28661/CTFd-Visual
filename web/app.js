@@ -87,7 +87,7 @@
     rps: 0, feedTokens: 5, feedT: 0, tlHover: -1,
     cine: null, cineQueue: [], cineOn: true,     // 首殺特寫
   };
-  const cam = { x: 0, y: 0, z: 1 };              // 流量圖鏡頭：看向 (x, y)，放大 z 倍
+  const cam = { x: 0, y: 0, z: 1, r: 0 };        // 流量圖鏡頭：看向 (x, y)，放大 z 倍，畫面旋轉 r 弧度
   const REDUCED_MOTION = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   const L = { W: 0, H: 0, cx: 0, cy: 0, Ro: 0, Ri: 0, fs: 11, margin: 100, arcs: [], step: 0 };
 
@@ -452,7 +452,7 @@
   function radialText(text, angle, r) {
     ctx.save();
     ctx.translate(L.cx + r * Math.cos(angle), L.cy + r * Math.sin(angle));
-    if (Math.cos(angle) < 0) { ctx.rotate(angle + Math.PI); ctx.textAlign = 'right'; }
+    if (Math.cos(angle + cam.r) < 0) { ctx.rotate(angle + Math.PI); ctx.textAlign = 'right'; }   // 依畫面上的角度決定翻轉，鏡頭旋轉時字也不會倒過來
     else { ctx.rotate(angle); ctx.textAlign = 'left'; }
     ctx.fillText(text, 0, 0);
     ctx.restore();
@@ -463,7 +463,7 @@
     const widths = chars.map((ch) => ctx.measureText(ch).width + 1.2);
     const total = widths.reduce((s, w) => s + w, 0);
     if (total > maxArc * r) return;
-    const flip = Math.sin(mid) > 0;         // 下半圈反向排，文字才不會上下顛倒
+    const flip = Math.sin(mid + cam.r) > 0; // 畫面下半圈反向排，文字才不會上下顛倒
     const dir = flip ? -1 : 1;
     let a = mid - (dir * total) / 2 / r;
     ctx.textAlign = 'center';
@@ -477,6 +477,14 @@
       ctx.restore();
       a += dir * half;
     }
+  }
+
+  function upright(x, y, fn) {   // 在 (x, y) 畫一個不跟著鏡頭旋轉、在畫面上保持正立的東西
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(-cam.r);
+    fn();
+    ctx.restore();
   }
 
   function curve(a, c, jit) {    // 回傳二次貝茲曲線的控制點
@@ -511,8 +519,9 @@
     const cine = stepCine(now);
     const focus = cine ? { kind: 'pair', a: S.cine.a.key, id: S.cine.c.id } : S.focus;
     const rel = focus ? relatedSet(focus) : null;
-    ctx.setTransform(dpr * cam.z, 0, 0, dpr * cam.z,
-      dpr * (L.W / 2 - cam.x * cam.z), dpr * (L.H / 2 - cam.y * cam.z));
+    const cr = Math.cos(cam.r) * cam.z, sr = Math.sin(cam.r) * cam.z;
+    ctx.setTransform(dpr * cr, dpr * sr, -dpr * sr, dpr * cr,
+      dpr * (L.W / 2 - (cr * cam.x - sr * cam.y)), dpr * (L.H / 2 - (sr * cam.x + cr * cam.y)));
 
     // 外圈導引線
     ctx.lineWidth = 1;
@@ -643,7 +652,7 @@
         ctx.beginPath(); ctx.arc(c.x, c.y, r + 3 + out * 20, 0, TAU); ctx.stroke();
         ctx.fillStyle = rgba('#f0a3a3', 1 - t);
         ctx.font = `700 ${fs + 3}px ${FONT}`; ctx.textAlign = 'center';
-        ctx.fillText('✕', c.x, c.y - r - 9 - out * 10);
+        upright(c.x, c.y, () => ctx.fillText('✕', 0, -r - 9 - out * 10));
       } else {
         const reach = fx.big ? 120 : 70;
         ctx.lineWidth = 2;
@@ -663,7 +672,7 @@
         }
         ctx.fillStyle = rgba('#7be07b', 1 - t * t);
         ctx.font = `700 ${fs + 6}px ${FONT}`; ctx.textAlign = 'center';
-        ctx.fillText('✓', c.x, c.y - r - 12 - out * 12);
+        upright(c.x, c.y, () => ctx.fillText('✓', 0, -r - 12 - out * 12));
       }
     }
     S.effects.length = keep;
@@ -850,8 +859,16 @@
     cam.z = z0 * Math.pow(z1 / z0, k);
   }
 
+  // 鏡頭旋轉：讓「畫面角度 = 世界角度 + r」。追蹤鏡頭要讓流量朝畫面正上方飛。
+  const wrapA = (x) => x - TAU * Math.round(x / TAU);
+  function chaseRoll(a, qx, qy, c, u) {
+    const dx = 2 * (1 - u) * (qx - a.x) + 2 * u * (c.x - qx);
+    const dy = 2 * (1 - u) * (qy - a.y) + 2 * u * (c.y - qy);
+    return -Math.PI / 2 - Math.atan2(dy, dx);
+  }
+
   function stepCine(now) {
-    cam.x = L.cx; cam.y = L.cy; cam.z = 1;
+    cam.x = L.cx; cam.y = L.cy; cam.z = 1; cam.r = 0;
     const cn = S.cine;
     if (!cn) return null;
     const { a, c } = cn;
@@ -859,9 +876,21 @@
     const t1 = CT.zoomIn, t2 = t1 + CT.hold, t3 = t2 + CT.travel, t4 = t3 + CT.impact, t5 = t4 + CT.zoomOut;
     const [qx, qy] = curve(a, c, 0);
     const st = { e, phase: 'in', u: 0, ti: -1, qx, qy, fade: 1, hideNode: false };
-    if (e < 0) {                   // 警報階段：鏡頭維持全景，準星鎖定玩家
+
+    // 運鏡用的角度：出發時的追蹤角 r0、命中時的追蹤角 rHit；環繞方向 s 跟著 r0 走，整段一路往同一邊轉
+    const roll0 = chaseRoll(a, qx, qy, c, 0);
+    const r0 = wrapA(roll0);
+    const s = r0 >= 0 ? 1 : -1;
+    const rW = s * 0.12;                                   // 警報時的微微傾斜
+    const rHit = r0 + wrapA(chaseRoll(a, qx, qy, c, 1) - roll0);
+    const ORBIT_IN = 0.4, ORBIT_HIT = 0.75;                // 推近時多繞一點、命中後繞著題目轉
+
+    if (e < 0) {                   // 警報階段：全景緩慢推進並微微旋轉，準星鎖定玩家
       st.phase = 'warn';
       st.w = e + CT.warn;
+      const k = ease(st.w / CT.warn);
+      cam.z = 1 + 0.06 * k;
+      cam.r = rW * k;
       return st;
     }
     if (cn.stage < 0) {
@@ -869,19 +898,24 @@
       $('cine').classList.remove('warn');
       $('cine').classList.add('on');
     }
-    if (e < t1) {
-      camMove(L.cx, L.cy, 1, a.x, a.y, CINE_Z1, ease(e / t1));
-    } else if (e < t2) {
-      st.phase = 'hold';
-      if (cn.stage < 1) { cn.stage = 1; Sound.charge(CT.hold + CT.travel); }
-      camMove(a.x, a.y, CINE_Z1, a.x, a.y, CINE_Z1 * 1.08, (e - t1) / CT.hold);
-    } else if (e < t3) {
+    if (e < t2) {                  // 推近 + 環繞玩家：一邊放大一邊轉到「流量朝上」的追蹤角度
+      const kr = e / t2;
+      cam.r = rW + (r0 - rW) * ease(kr) + s * ORBIT_IN * Math.sin(Math.PI * kr);
+      if (e < t1) {
+        camMove(L.cx, L.cy, 1.06, a.x, a.y, CINE_Z1, ease(e / t1));
+      } else {
+        st.phase = 'hold';
+        if (cn.stage < 1) { cn.stage = 1; Sound.charge(CT.hold + CT.travel); }
+        camMove(a.x, a.y, CINE_Z1, a.x, a.y, CINE_Z1 * 1.08, (e - t1) / CT.hold);
+      }
+    } else if (e < t3) {           // 追蹤鏡頭：跟著流量飛，畫面隨路徑轉向
       st.phase = 'travel';
       if (cn.stage < 2) { cn.stage = 2; setCineSub(`→ ${c.name}`, false); }
       const k = (e - t2) / CT.travel;
       st.u = ease(k);
       const [hx, hy] = bezPoint(a, qx, qy, c, st.u);
       camMove(hx, hy, CINE_Z1 * 1.08, hx, hy, CINE_Z2, k);
+      cam.r = r0 + wrapA(chaseRoll(a, qx, qy, c, st.u) - roll0);
     } else if (e < t5) {
       st.u = 1;
       st.ti = e - t3;
@@ -897,6 +931,7 @@
       if (e < t4) {
         st.phase = 'impact';
         camMove(c.x, c.y, CINE_Z2, c.x, c.y, CINE_Z2 * 1.06, st.ti / CT.impact);
+        cam.r = rHit + s * ORBIT_HIT * easeOut(st.ti / CT.impact);   // 繞著被擊破的題目慢慢轉
         if (st.ti < 520) {         // 畫面震動
           const amp = (6 * (1 - st.ti / 520)) / cam.z;
           cam.x += Math.sin(st.ti * 0.09) * amp;
@@ -906,6 +941,7 @@
         st.phase = 'out';
         const k = ease((e - t4) / CT.zoomOut);
         camMove(c.x, c.y, CINE_Z2 * 1.06, L.cx, L.cy, 1, k);
+        cam.r = wrapA(rHit + s * ORBIT_HIT) * (1 - k);              // 走最短的方向轉回正
         st.fade = 1 - k;
       }
     } else {
@@ -1050,16 +1086,18 @@
       ctx.fillStyle = color; ctx.strokeStyle = INK.plane; ctx.lineWidth = 2;
       ctx.beginPath(); ctx.arc(c.x, c.y, Math.max(0.1, r0 * s), 0, TAU); ctx.fill(); ctx.stroke();
     }
-    if (ti >= 700) {                             // 插旗
+    if (ti >= 700) {                             // 插旗（在畫面上永遠直立，鏡頭轉也一樣）
       const s = easeOutBack((ti - 700) / 450);
-      const base = c.y - r0 * 0.4, top = base - 24 * s;
+      const base = -r0 * 0.4, top = base - 24 * s;
       ctx.globalAlpha = st.fade;
-      ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 1.6;
-      ctx.beginPath(); ctx.moveTo(c.x, base); ctx.lineTo(c.x, top); ctx.stroke();
-      ctx.fillStyle = INK.good; ctx.strokeStyle = INK.plane; ctx.lineWidth = 0.8;
-      ctx.beginPath();
-      ctx.moveTo(c.x, top); ctx.lineTo(c.x + 14 * s, top + 4.5 * s); ctx.lineTo(c.x, top + 9 * s);
-      ctx.closePath(); ctx.fill(); ctx.stroke();
+      upright(c.x, c.y, () => {
+        ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 1.6;
+        ctx.beginPath(); ctx.moveTo(0, base); ctx.lineTo(0, top); ctx.stroke();
+        ctx.fillStyle = INK.good; ctx.strokeStyle = INK.plane; ctx.lineWidth = 0.8;
+        ctx.beginPath();
+        ctx.moveTo(0, top); ctx.lineTo(14 * s, top + 4.5 * s); ctx.lineTo(0, top + 9 * s);
+        ctx.closePath(); ctx.fill(); ctx.stroke();
+      });
       ctx.globalAlpha = 1;
     }
   }
@@ -1379,7 +1417,7 @@
     const unit = unitLabel();
     $('actors-title').textContent = '活躍' + unit;
     $('t-actors-l').textContent = '活躍' + unit;
-    document.querySelector('.seg').hidden = !S.hasTeams;
+    $('sec-mode').hidden = !S.hasTeams;      // 沒有隊伍資料時，選單裡不顯示「顯示單位」
     for (const b of document.querySelectorAll('.seg button')) b.classList.toggle('on', b.dataset.mode === S.mode);
   }
 
@@ -1393,31 +1431,48 @@
         rebuild();
       });
     }
-    for (const chip of document.querySelectorAll('.chip[data-filter]')) {
-      chip.addEventListener('click', () => {
-        const f = chip.dataset.filter;
+    // 顯示選項下拉選單：點按鈕開關，點選單外面或按 Esc 關閉；勾選項目時保持開啟方便連續調整
+    const menuBtn = $('btn-menu'), menu = $('menu');
+    const setMenu = (open) => {
+      menu.hidden = !open;
+      menuBtn.setAttribute('aria-expanded', String(open));
+    };
+    menuBtn.addEventListener('click', () => setMenu(menu.hidden));
+    document.addEventListener('pointerdown', (e) => {
+      if (!menu.hidden && !e.target.closest('.menu-wrap')) setMenu(false);
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && !menu.hidden) { setMenu(false); menuBtn.focus(); }
+    });
+
+    const setOpt = (el, on) => {
+      el.classList.toggle('on', on);
+      el.setAttribute('aria-pressed', String(on));
+    };
+    for (const opt of document.querySelectorAll('.opt[data-filter]')) {
+      opt.addEventListener('click', () => {
+        const f = opt.dataset.filter;
         S.filters[f] = !S.filters[f];
-        chip.classList.toggle('on', S.filters[f]);
-        chip.setAttribute('aria-pressed', String(S.filters[f]));
+        setOpt(opt, S.filters[f]);
         rebuild();
       });
     }
-    $('chip-cine').addEventListener('click', (e) => {
+    $('opt-cine').addEventListener('click', (e) => {
       S.cineOn = !S.cineOn;
-      e.currentTarget.classList.toggle('on', S.cineOn);
-      e.currentTarget.setAttribute('aria-pressed', String(S.cineOn));
+      setOpt(e.currentTarget, S.cineOn);
       if (!S.cineOn && S.cine) endCine(true);
     });
-    const soundChip = $('chip-sound');
+    const soundOpt = $('opt-sound');
     const syncSoundUi = () => {
       const locked = Sound.locked;
-      soundChip.classList.toggle('on', Sound.wanted);
-      soundChip.classList.toggle('locked', locked);
-      soundChip.setAttribute('aria-pressed', String(Sound.wanted));
-      soundChip.textContent = locked ? '音效 · 點擊啟用' : '音效';
+      setOpt(soundOpt, Sound.wanted);
+      soundOpt.classList.toggle('locked', locked);
+      menuBtn.classList.toggle('attn', locked);
+      menuBtn.title = locked ? '音效已開啟，點一下頁面任何地方即可出聲' : '';
+      $('opt-sound-d').textContent = locked ? '瀏覽器擋住了，點一下頁面即可出聲' : '警笛、命中與插旗音效';
     };
     Sound.onChange = syncSoundUi;
-    soundChip.addEventListener('click', () => Sound.toggle());
+    soundOpt.addEventListener('click', () => Sound.toggle());
     // 已開啟音效時，頁面上任何一次點擊 / 按鍵都順便解鎖瀏覽器的自動播放限制
     for (const type of ['pointerdown', 'keydown']) document.addEventListener(type, () => Sound.unlock(), true);
     syncSoundUi();
