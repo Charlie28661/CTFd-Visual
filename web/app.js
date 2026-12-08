@@ -672,9 +672,128 @@
     if (cine) drawCine(cine);
   }
 
+  // ---- 音效（Web Audio 即時合成，不需要音檔） ------------------------------------
+  // 瀏覽器規定要先有使用者互動才能出聲：開啟後若還沒互動過，按鈕會顯示「點擊啟用」。
+  const Sound = (() => {
+    const PREF = 'ctfd-visual-sound';
+    let ac = null, master = null, noiseBuf = null;
+    let want = false;
+    try { want = localStorage.getItem(PREF) === '1'; } catch (_) { /* 無痕模式等 */ }
+    let onChange = () => {};
+
+    function ensure() {
+      if (!ac) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return;
+        ac = new AC();
+        master = ac.createGain();
+        master.gain.value = want ? 0.55 : 0;
+        const comp = ac.createDynamicsCompressor();
+        master.connect(comp);
+        comp.connect(ac.destination);
+        ac.onstatechange = () => onChange();
+      }
+      if (ac.state === 'suspended') ac.resume().catch(() => {});
+    }
+
+    const ready = () => want && ac && ac.state === 'running';
+
+    function env(g, t, vol, attack, dur) {
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.exponentialRampToValueAtTime(vol, t + attack);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    }
+
+    function tone(type, f0, f1, t, dur, vol, attack = 0.01) {
+      const o = ac.createOscillator(), g = ac.createGain();
+      o.type = type;
+      o.frequency.setValueAtTime(f0, t);
+      if (f1 !== f0) o.frequency.exponentialRampToValueAtTime(f1, t + dur);
+      env(g, t, vol, attack, dur);
+      o.connect(g); g.connect(master);
+      o.start(t); o.stop(t + dur + 0.05);
+    }
+
+    function noise(kind, f0, f1, t, dur, vol, attack = 0.005, q = 0.8) {
+      if (!noiseBuf) {
+        noiseBuf = ac.createBuffer(1, ac.sampleRate * 2, ac.sampleRate);
+        const d = noiseBuf.getChannelData(0);
+        for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+      }
+      const src = ac.createBufferSource(), f = ac.createBiquadFilter(), g = ac.createGain();
+      src.buffer = noiseBuf; src.loop = true;
+      f.type = kind; f.Q.value = q;
+      f.frequency.setValueAtTime(f0, t);
+      f.frequency.exponentialRampToValueAtTime(f1, t + dur);
+      env(g, t, vol, attack, dur);
+      src.connect(f); f.connect(g); g.connect(master);
+      src.start(t); src.stop(t + dur + 0.05);
+    }
+
+    return {
+      get wanted() { return want; },
+      get locked() { return want && (!ac || ac.state !== 'running'); },
+      set onChange(fn) { onChange = fn; },
+      unlock() { if (want) ensure(); },
+      toggle() {
+        if (want && this.locked) { ensure(); return; }   // 已開啟但被瀏覽器擋住：這次點擊只負責解鎖
+        want = !want;
+        try { localStorage.setItem(PREF, want ? '1' : '0'); } catch (_) { /* ignore */ }
+        if (want) ensure();
+        if (master) master.gain.setTargetAtTime(want ? 0.55 : 0, ac.currentTime, 0.02);
+        if (ready()) this.blip();
+        onChange();
+      },
+      blip() {
+        if (!ready()) return;
+        const t = ac.currentTime + 0.02;
+        tone('sine', 880, 880, t, 0.09, 0.15);
+        tone('sine', 1320, 1320, t + 0.1, 0.12, 0.12);
+      },
+      // 首殺警報：雙音警笛，和畫面上的閃爍同步（每 0.27 秒一聲）
+      siren(ms) {
+        if (!ready()) return;
+        const t = ac.currentTime + 0.02;
+        const n = Math.max(2, Math.floor(ms / 270));
+        for (let i = 0; i < n; i++) {
+          const s = t + i * 0.27, f = i % 2 ? 622 : 932;
+          tone('sawtooth', f * 1.03, f, s, 0.23, 0.13, 0.012);
+          tone('square', f / 2, f / 2, s, 0.23, 0.05, 0.012);
+        }
+        tone('sine', 55, 45, t, n * 0.27, 0.22, 0.05);      // 底下的低頻轟鳴
+      },
+      // 蓄力 + 流量衝刺：越來越高、越來越大聲的呼嘯
+      charge(ms) {
+        if (!ready()) return;
+        const t = ac.currentTime + 0.01, d = ms / 1000;
+        noise('bandpass', 250, 3200, t, d, 0.35, d * 0.92, 1.2);
+        tone('sine', 160, 760, t, d, 0.12, d * 0.9);
+      },
+      // 命中：低頻爆炸 + 碎裂聲
+      impact() {
+        if (!ready()) return;
+        const t = ac.currentTime + 0.01;
+        tone('sine', 150, 38, t, 0.95, 0.75, 0.004);
+        tone('triangle', 80, 42, t, 0.6, 0.3, 0.004);
+        noise('lowpass', 4200, 180, t, 0.6, 0.5, 0.003);
+        noise('highpass', 3000, 6000, t + 0.04, 0.35, 0.12, 0.003);
+      },
+      // 插旗：上行琶音
+      flag(delay) {
+        if (!ready()) return;
+        const t = ac.currentTime + delay;
+        [784, 988, 1319, 1568].forEach((f, i) => {
+          tone('triangle', f, f, t + i * 0.09, 0.55, 0.13, 0.008);
+          tone('sine', f * 2, f * 2, t + i * 0.09, 0.4, 0.035, 0.008);
+        });
+      },
+    };
+  })();
+
   // ---- 首殺特寫 ---------------------------------------------------------------
-  // 流程：鏡頭推近玩家 → 蓄力 → 流量沿著連線衝向題目（鏡頭跟拍）→ 題目被擊破 → 拉回全景
-  const CT = { zoomIn: 1100, hold: 1000, travel: 2000, impact: 2900, zoomOut: 1200 };
+  // 流程：首殺警報（警笛 + 鎖定準星）→ 鏡頭推近玩家 → 蓄力 → 流量沿著連線衝向題目（鏡頭跟拍）
+  //       → 題目被擊破 → 拉回全景
+  const CT = { warn: 1900, zoomIn: 1100, hold: 1000, travel: 2000, impact: 2900, zoomOut: 1200 };
   const CINE_Z1 = 2.6, CINE_Z2 = 3.1;
   const ease = (t) => (t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2);
   const easeOut = (t) => 1 - Math.pow(1 - clamp(t, 0, 1), 3);
@@ -699,12 +818,14 @@
   }
 
   function startCine(job) {
-    S.cine = { ev: job.ev, a: job.a, c: job.c, t0: performance.now(), stage: 0, r0: 8 };
+    S.cine = { ev: job.ev, a: job.a, c: job.c, t0: performance.now(), stage: -1, r0: 8 };
     const who = job.ev.team && job.a.name !== job.ev.user ? `${job.a.name}（${job.ev.user}）` : job.a.name;
     $('cine-main').textContent = who;
     setCineSub('送出 Flag…', false);
-    $('cine').classList.add('on');
+    $('cine').classList.remove('on');
+    $('cine').classList.add('warn');
     flowEl.classList.add('cine-on');
+    Sound.siren(CT.warn - 150);
   }
 
   function endCine(dropQueue) {
@@ -714,7 +835,7 @@
       const next = S.cineQueue.shift();
       if (S.chals.has(next.c.id)) return startCine(next);
     }
-    $('cine').classList.remove('on');
+    $('cine').classList.remove('on', 'warn');
     flowEl.classList.remove('cine-on');
   }
 
@@ -734,18 +855,29 @@
     const cn = S.cine;
     if (!cn) return null;
     const { a, c } = cn;
-    const e = now - cn.t0;
+    const e = now - cn.t0 - CT.warn;
     const t1 = CT.zoomIn, t2 = t1 + CT.hold, t3 = t2 + CT.travel, t4 = t3 + CT.impact, t5 = t4 + CT.zoomOut;
     const [qx, qy] = curve(a, c, 0);
     const st = { e, phase: 'in', u: 0, ti: -1, qx, qy, fade: 1, hideNode: false };
+    if (e < 0) {                   // 警報階段：鏡頭維持全景，準星鎖定玩家
+      st.phase = 'warn';
+      st.w = e + CT.warn;
+      return st;
+    }
+    if (cn.stage < 0) {
+      cn.stage = 0;
+      $('cine').classList.remove('warn');
+      $('cine').classList.add('on');
+    }
     if (e < t1) {
       camMove(L.cx, L.cy, 1, a.x, a.y, CINE_Z1, ease(e / t1));
     } else if (e < t2) {
       st.phase = 'hold';
+      if (cn.stage < 1) { cn.stage = 1; Sound.charge(CT.hold + CT.travel); }
       camMove(a.x, a.y, CINE_Z1, a.x, a.y, CINE_Z1 * 1.08, (e - t1) / CT.hold);
     } else if (e < t3) {
       st.phase = 'travel';
-      if (cn.stage < 1) { cn.stage = 1; setCineSub(`→ ${c.name}`, false); }
+      if (cn.stage < 2) { cn.stage = 2; setCineSub(`→ ${c.name}`, false); }
       const k = (e - t2) / CT.travel;
       st.u = ease(k);
       const [hx, hy] = bezPoint(a, qx, qy, c, st.u);
@@ -753,11 +885,13 @@
     } else if (e < t5) {
       st.u = 1;
       st.ti = e - t3;
-      if (cn.stage < 2) {          // 命中的瞬間
-        cn.stage = 2;
+      if (cn.stage < 3) {          // 命中的瞬間
+        cn.stage = 3;
         c.heat += 6; c.pulse = 1;
         cn.r0 = Math.max(7, chalRadius(c));
         setCineSub(`攻破 ${c.name}　+${c.value} 分`, true);
+        Sound.impact();
+        Sound.flag(0.7);           // 和插旗動畫（命中後 0.7 秒）同步
       }
       st.hideNode = st.ti < 1500;
       if (e < t4) {
@@ -788,6 +922,31 @@
     const color = catColor(c.category);
     const { qx, qy } = st;
     ctx.lineCap = 'round';
+
+    // 警報階段：紅色準星從外面收緊、鎖定玩家
+    if (st.phase === 'warn') {
+      const k = easeOut(st.w / (CT.warn * 0.7));
+      const blink = Math.floor(st.w / 270) % 2 === 0;
+      const size = 46 - 30 * k, arm = 7;
+      ctx.save();
+      ctx.translate(a.x, a.y);
+      ctx.rotate((1 - k) * Math.PI * 0.75);
+      ctx.strokeStyle = rgba(INK.critical, blink ? 1 : 0.55);
+      ctx.lineWidth = 2;
+      for (let q = 0; q < 4; q++) {
+        ctx.rotate(Math.PI / 2);
+        ctx.beginPath();
+        ctx.moveTo(size, size - arm); ctx.lineTo(size, size); ctx.lineTo(size - arm, size);
+        ctx.stroke();
+      }
+      ctx.restore();
+      ctx.strokeStyle = rgba(INK.critical, (blink ? 0.7 : 0.3) * k);
+      ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.arc(a.x, a.y, 9, 0, TAU); ctx.stroke();
+      ctx.fillStyle = rgba('#ffffff', blink ? 1 : 0.6);
+      ctx.beginPath(); ctx.arc(a.x, a.y, 4.5, 0, TAU); ctx.fill();
+      return;
+    }
 
     // 玩家：光暈 + 向內收束的蓄力圈
     const actorGlow = st.phase === 'impact' ? Math.max(0, 1 - st.ti / 800) : st.phase === 'out' ? 0 : 1;
@@ -1249,6 +1408,19 @@
       e.currentTarget.setAttribute('aria-pressed', String(S.cineOn));
       if (!S.cineOn && S.cine) endCine(true);
     });
+    const soundChip = $('chip-sound');
+    const syncSoundUi = () => {
+      const locked = Sound.locked;
+      soundChip.classList.toggle('on', Sound.wanted);
+      soundChip.classList.toggle('locked', locked);
+      soundChip.setAttribute('aria-pressed', String(Sound.wanted));
+      soundChip.textContent = locked ? '音效 · 點擊啟用' : '音效';
+    };
+    Sound.onChange = syncSoundUi;
+    soundChip.addEventListener('click', () => Sound.toggle());
+    // 已開啟音效時，頁面上任何一次點擊 / 按鍵都順便解鎖瀏覽器的自動播放限制
+    for (const type of ['pointerdown', 'keydown']) document.addEventListener(type, () => Sound.unlock(), true);
+    syncSoundUi();
     $('btn-full').addEventListener('click', () => {
       if (document.fullscreenElement) document.exitFullscreen();
       else document.documentElement.requestFullscreen().catch(() => {});

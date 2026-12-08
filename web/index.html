@@ -33,6 +33,7 @@
         <button type="button" class="chip on" data-filter="submit" title="提交 flag（答錯 / 解出）">Flag 提交</button>
       </div>
       <button type="button" class="chip on" id="chip-cine" aria-pressed="true" title="有人拿下題目首殺時，播放鏡頭特寫動畫">首殺特寫</button>
+      <button type="button" class="chip" id="chip-sound" aria-pressed="false" title="首殺警報、命中與插旗音效（瀏覽器要求先點一下頁面才能出聲）">音效</button>
       <button type="button" class="icon-btn" id="btn-full" title="全螢幕">⛶</button>
       <span class="status" id="status"><i></i><span>連線中…</span></span>
     </div>
@@ -54,6 +55,10 @@
         <div class="cine" id="cine" aria-live="polite">
           <div class="bar top"></div>
           <div class="bar bottom"></div>
+          <div class="cine-alert" aria-hidden="true">
+            <div class="alert-tag"><span class="alert-ico">⚠</span>首殺警報</div>
+            <div class="alert-sub">FIRST BLOOD INCOMING</div>
+          </div>
           <div class="cine-cap">
             <span class="cine-tag">首殺 · FIRST BLOOD</span>
             <div class="cine-main" id="cine-main"></div>
