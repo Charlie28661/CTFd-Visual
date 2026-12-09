@@ -111,21 +111,50 @@ body { display: flex; flex-direction: column; }
 .opt.locked .opt-d { color: #fab219; }
 button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
+/* 現在時間 */
+.clock { display: flex; flex-direction: column; align-items: flex-end; line-height: 1.1; padding-right: 4px; }
+.clock-t { font-size: 22px; font-weight: 650; font-variant-numeric: tabular-nums; letter-spacing: .02em; }
+.clock-d { font-size: 11px; color: var(--muted); margin-top: 2px; white-space: nowrap; }
+
+/* 題目服務異常提示 */
+.health-chip {
+  display: inline-flex; align-items: center; gap: 6px; white-space: nowrap;
+  font: inherit; font-size: 12px; font-weight: 600; cursor: pointer;
+  border-radius: 999px; padding: 4px 11px; border: 1px solid;
+}
+.health-chip.bad { color: #f4b4b4; background: rgba(208, 59, 59, .16); border-color: rgba(208, 59, 59, .65); animation: chip-pulse 1.6s ease-in-out infinite; }
+.health-chip.warn { color: #f0cd85; background: rgba(227, 165, 43, .12); border-color: rgba(227, 165, 43, .5); }
+.health-chip[hidden] { display: none; }
+@keyframes chip-pulse { 50% { box-shadow: 0 0 0 4px rgba(208, 59, 59, .18); } }
+
 .status { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); white-space: nowrap; }
 .status i { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
 .status.ok i { background: var(--good); }
 .status.bad i { background: var(--critical); }
 
 /* ---------- 版面 ---------- */
+/* 三欄永遠保留，收起的欄寬度變 0（可以平滑動畫），中間的流量圖自動撐滿 */
 .grid {
+  --col-l: 280px; --col-r: 320px;
   flex: 1; min-height: 0;
   display: grid;
-  grid-template-columns: 280px minmax(0, 1fr) 320px;
+  grid-template-columns: var(--col-l) minmax(0, 1fr) var(--col-r);
   gap: 10px;
   padding: 10px;
+  transition: grid-template-columns .3s ease, padding .3s ease;
 }
-.center { display: grid; grid-template-rows: minmax(0, 1fr) 150px; gap: 10px; min-width: 0; min-height: 0; }
-.right { display: grid; grid-template-rows: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; min-height: 0; }
+.grid.hide-left { --col-l: 0px; padding-left: 0; }
+.grid.hide-right { --col-r: 0px; padding-right: 0; }
+#p-chals, .right, .timeline { transition: opacity .2s ease, visibility .2s; }
+.grid.hide-left #p-chals, .grid.hide-right .right, .center.hide-tl .timeline { opacity: 0; visibility: hidden; }
+.center {
+  --tl-h: 150px;
+  display: grid; grid-template-rows: minmax(0, 1fr) var(--tl-h); row-gap: 10px; min-width: 0; min-height: 0;
+  transition: grid-template-rows .3s ease, row-gap .3s ease;
+}
+.center.hide-tl { --tl-h: 0px; row-gap: 0; }
+.right { display: grid; grid-template-rows: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; min-width: 0; min-height: 0; overflow: hidden; }
+#p-chals { min-width: 0; }
 
 .panel {
   background: var(--surface);
@@ -209,6 +238,18 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .toast span { flex: none; }
 .toast .fb { font-size: 10px; font-weight: 700; letter-spacing: .08em; padding: 2px 6px; border-radius: 4px; background: var(--good); color: #fff; }
 .toast.out { opacity: 0; transition: opacity .5s; }
+.toast.bad { border-left-color: var(--critical); }
+.toast.bad .ico { color: #f07a7a; }
+.toast .dim { color: var(--muted); }
+
+/* 排行榜 / 資訊卡上的服務狀態 */
+.rank li.down .r-meta { color: #f0a3a3; }
+.rank li.down .r-name { color: #f4b4b4; }
+.rank li.slow .r-meta { color: #f0cd85; }
+.card .c-health { font-size: 11px; margin: 2px 0 6px; color: var(--muted); }
+.card .c-health.down { color: #f0a3a3; }
+.card .c-health.slow { color: #f0cd85; }
+.legend .glyph.down { color: var(--critical); }
 @keyframes toast-in { from { opacity: 0; transform: translateY(-8px); } to { opacity: 1; transform: none; } }
 
 /* 首殺特寫：上下黑邊 + 字幕 */
@@ -324,19 +365,22 @@ code { background: var(--surface-2); padding: 1px 5px; border-radius: 4px; font-
 /* ---------- 窄螢幕 ---------- */
 @media (max-width: 1180px) {
   .tiles { display: none; }
-  .grid { grid-template-columns: 230px minmax(0, 1fr); }
+  .grid { --col-l: 230px; --col-r: 0px; padding-right: 0; }
   .right { display: none; }
 }
 @media (max-width: 760px) {
-  .grid { grid-template-columns: minmax(0, 1fr); }
+  .grid { --col-l: 0px; --col-r: 0px; padding-left: 0; padding-right: 0; }
   #p-chals, .brand .sub { display: none; }
   .top { gap: 12px; }
   .menu { position: fixed; top: 56px; left: 8px; right: 8px; width: auto; }
+  .clock-d, .status span, #health-chip-t { display: none; }
+  .clock-t { font-size: 17px; }
 }
 @media (max-height: 640px) {
-  .center { grid-template-rows: minmax(0, 1fr) 112px; }
+  .center { --tl-h: 112px; }
+  .center.hide-tl { --tl-h: 0px; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .toast, .feed li { animation: none; }
+  .toast, .feed li, .health-chip.bad { animation: none; }
   .r-bar i { transition: none; }
 }

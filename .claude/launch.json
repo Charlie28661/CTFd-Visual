@@ -4,8 +4,30 @@
     {
       "name": "ctfd-visual-demo",
       "runtimeExecutable": "python",
-      "runtimeArgs": ["server.py", "--demo", "--host", "127.0.0.1", "--port", "8088"],
+      "runtimeArgs": [
+        "server.py",
+        "--demo",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "8088"
+      ],
       "port": 8088
+    },
+    {
+      "name": "ctfd-visual-demo-large",
+      "runtimeExecutable": "python",
+      "runtimeArgs": [
+        "server.py",
+        "--demo",
+        "--demo-scale",
+        "6",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "8090"
+      ],
+      "port": 8090
     }
   ]
 }

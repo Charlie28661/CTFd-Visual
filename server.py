@@ -7,6 +7,7 @@
 
 執行：
     python server.py --demo            # 用模擬流量看效果
+    python server.py --demo --demo-scale 6   # 題目和隊伍都放大 6 倍，測試大型比賽的畫面
     python server.py --config config.json
 """
 import argparse
@@ -17,12 +18,16 @@ import mimetypes
 import os
 import queue
 import secrets
+import socket
+import ssl
 import sys
 import threading
 import time
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib import request as urlrequest
+from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlparse
 
 ROOT = Path(__file__).resolve().parent
@@ -33,6 +38,7 @@ MAX_BODY = 4 * 1024 * 1024
 MAX_PENDING = 4000          # 每次推播最多帶的事件數，超過就丟掉最舊的
 IP_TTL = 6 * 3600           # IP → 使用者對應的有效時間
 PSEUDO = "x:"               # 只存在於 port_map / host_map、CTFd 沒有的題目 id 前綴
+HEALTH_STATES = {"up", "slow", "down"}
 
 
 def clean(value, limit=64):
@@ -72,6 +78,8 @@ class Hub:
         self.timeline = deque(maxlen=300)   # [sec, platform, traffic, fail, solve]
         self.pending_events = []
         self.pending_chals = {}
+        self.health = {}            # 題目 id -> 服務健康狀態 {s, since, ts, ms?, d?}
+        self.pending_health = {}
         self.full_resync = False
         self.clients = set()
         self.seq = 0
@@ -138,6 +146,8 @@ class Hub:
             c["total"] += ghost["total"]
             c["fails"] += ghost["fails"]
             del self.challenges[ghost["id"]]
+            if ghost["id"] in self.health:
+                self.health[cid] = self.pending_health[cid] = self.health.pop(ghost["id"])
             self.full_resync = True
         return cid
 
@@ -151,6 +161,7 @@ class Hub:
         if replace:
             for cid in [k for k in self.challenges if k not in seen and not k.startswith(PSEUDO)]:
                 c = self.challenges.pop(cid)
+                self.health.pop(cid, None)
                 if self.name_index.get(c["name"].lower()) == cid:
                     del self.name_index[c["name"].lower()]
                 self.full_resync = True
@@ -267,6 +278,43 @@ class Hub:
         self.timeline[-1][col] += count
         return True
 
+    # ---- 服務健康 ---------------------------------------------------------
+    def _set_health(self, cid, status, ms, detail, now):
+        prev = self.health.get(cid)
+        same = prev is not None and prev["s"] == status
+        h = {"s": status, "since": prev["since"] if same else round(now), "ts": round(now)}
+        if ms is not None:
+            h["ms"] = to_int(ms, hi=600000)
+        detail = clean(detail, 120)
+        if detail and status != "up":
+            h["d"] = detail
+        self.health[cid] = h
+        self.pending_health[cid] = h
+        if not same:
+            label = self.challenges[cid]["name"]
+            print(f"[健康] {label}: {prev['s'] if prev else '—'} → {status}"
+                  + (f"（{detail}）" if detail and status != "up" else ""), flush=True)
+
+    def _health(self, raw, now):
+        status = raw.get("status")
+        if status not in HEALTH_STATES:
+            return False
+        cid = self._resolve_challenge(raw)
+        if cid is None:
+            return False
+        self._set_health(cid, status, raw.get("latency_ms"), raw.get("detail"), now)
+        return True
+
+    def report_health(self, ref, status, ms=None, detail=None):
+        """內建健康檢查器回報用：ref 是題目 id 或名稱。"""
+        with self.lock:
+            cid = self._by_ref(ref)
+            if cid is not None:
+                self._set_health(cid, status, ms, detail, time.time())
+
+    def _public_health(self):
+        return {cid: h for cid, h in self.health.items() if cid in self.challenges}
+
     def ingest(self, payload):
         if not isinstance(payload, dict):
             return 0
@@ -281,6 +329,11 @@ class Hub:
                 for raw in events:
                     if isinstance(raw, dict) and self._event(raw, now):
                         accepted += 1
+            health = payload.get("health")
+            if isinstance(health, list):
+                for raw in health:
+                    if isinstance(raw, dict) and self._health(raw, now):
+                        accepted += 1
         return accepted
 
     # ---- 推播 -------------------------------------------------------------
@@ -293,6 +346,7 @@ class Hub:
                 "challenges": [self._public(c) for c in self.challenges.values()],
                 "recent": list(self.recent),
                 "timeline": [list(row) for row in self.timeline],
+                "health": self._public_health(),
             }
 
     def add_client(self):
@@ -310,7 +364,8 @@ class Hub:
         while True:
             time.sleep(0.1)
             with self.lock:
-                if not (self.pending_events or self.pending_chals or self.full_resync):
+                if not (self.pending_events or self.pending_chals or self.pending_health
+                        or self.full_resync):
                     continue
                 msg = {}
                 if self.full_resync:
@@ -320,8 +375,12 @@ class Hub:
                                          if c["id"] in self.challenges]
                 if self.pending_events:
                     msg["events"] = self.pending_events[-MAX_PENDING:]
+                if self.pending_health:
+                    msg["health"] = {cid: h for cid, h in self.pending_health.items()
+                                     if cid in self.challenges}
                 self.pending_events = []
                 self.pending_chals = {}
+                self.pending_health = {}
                 self.full_resync = False
                 clients = list(self.clients)
             chunk = ("data: " + json.dumps(msg, ensure_ascii=False, separators=(",", ":")) + "\n\n").encode()
@@ -331,6 +390,104 @@ class Hub:
                 except queue.Full:      # 太慢的瀏覽器直接斷線，讓它自動重連拿新快照
                     client.dead = True
                     self.remove_client(client)
+
+
+class HealthChecker:
+    """定時主動檢查每一題的服務：tcp://host:port 測試能否連線，http(s):// 測試能否正常回應。
+
+    設定（config.json 的 "health"）：
+        interval   每輪檢查的間隔秒數（預設 15）
+        timeout    單次檢查逾時秒數（預設 4）
+        fail_after 連續失敗幾次才判定為掛掉，避免偶發失敗誤報（預設 2）
+        slow_ms    回應超過幾毫秒算「回應慢」（預設 1500）
+        verify_tls 是否驗證 https 憑證（預設 false，題目常用自簽憑證）
+        checks     { 題目名稱或 id: 檢查位址 }
+    """
+
+    def __init__(self, hub, cfg):
+        hc = cfg.get("health") or {}
+        self.hub = hub
+        self.interval = max(3.0, float(hc.get("interval", 15)))
+        self.timeout = max(0.5, float(hc.get("timeout", 4)))
+        self.fail_after = max(1, int(hc.get("fail_after", 2)))
+        self.slow_ms = max(1.0, float(hc.get("slow_ms", 1500)))
+        self.tls = None if hc.get("verify_tls") else ssl._create_unverified_context()
+        self.checks = []
+        for ref, target in (hc.get("checks") or {}).items():
+            url = str(target).strip()
+            if "://" not in url:
+                url = "tcp://" + url
+            parsed = urlparse(url)
+            if parsed.scheme not in ("tcp", "http", "https") or not parsed.hostname:
+                print(f"[設定] 忽略無法解析的健康檢查位址：{target!r}", file=sys.stderr)
+                continue
+            if parsed.scheme == "tcp" and not parsed.port:
+                print(f"[設定] tcp 健康檢查需要 port：{target!r}", file=sys.stderr)
+                continue
+            self.checks.append((int(ref) if str(ref).isdigit() else str(ref), url))
+        self.fails = {}
+        self.state = {}
+
+    def start(self):
+        if self.checks:
+            threading.Thread(target=self._loop, daemon=True).start()
+            print(f"健康檢查：{len(self.checks)} 個題目服務，每 {self.interval:g} 秒一輪", flush=True)
+
+    def probe(self, url):
+        """回傳 (是否正常, 毫秒, 說明)。"""
+        parsed = urlparse(url)
+        t0 = time.perf_counter()
+        try:
+            if parsed.scheme == "tcp":
+                with socket.create_connection((parsed.hostname, parsed.port), timeout=self.timeout):
+                    pass
+                return True, (time.perf_counter() - t0) * 1000, None
+            req = urlrequest.Request(url, headers={"User-Agent": "CTFdVisual-health/1.0"})
+            ctx = self.tls if parsed.scheme == "https" else None
+            try:
+                with urlrequest.urlopen(req, timeout=self.timeout, context=ctx) as resp:
+                    resp.read(1024)
+                    code = resp.status
+            except HTTPError as exc:   # 4xx 代表服務有在回應，只有 5xx 算異常
+                code = exc.code
+            ms = (time.perf_counter() - t0) * 1000
+            return code < 500, ms, None if code < 500 else f"HTTP {code}"
+        except socket.timeout:
+            return False, None, "逾時"
+        except ConnectionRefusedError:
+            return False, None, "拒絕連線"
+        except OSError as exc:
+            reason = getattr(exc, "reason", None)
+            if isinstance(reason, socket.timeout):
+                return False, None, "逾時"
+            if isinstance(reason, ConnectionRefusedError):
+                return False, None, "拒絕連線"
+            return False, None, clean(reason or exc, 80) or "連線失敗"
+
+    def _check(self, ref, url):
+        ok, ms, detail = self.probe(url)
+        key = (ref, url)
+        if ok:
+            self.fails[key] = 0
+            status = "slow" if ms > self.slow_ms else "up"
+            if status == "slow":
+                detail = f"回應 {ms / 1000:.1f} 秒"
+        else:
+            self.fails[key] = self.fails.get(key, 0) + 1
+            if self.fails[key] < self.fail_after:
+                return          # 還沒連續失敗到門檻：先不改狀態
+            status = "down"
+        self.hub.report_health(ref, status, ms, detail)
+
+    def _loop(self):
+        while True:
+            t0 = time.monotonic()
+            threads = [threading.Thread(target=self._check, args=chk, daemon=True) for chk in self.checks]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join(self.timeout + 2)
+            time.sleep(max(1.0, self.interval - (time.monotonic() - t0)))
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -486,6 +643,8 @@ def main():
     ap.add_argument("--port", type=int)
     ap.add_argument("--token", help="收集器上傳事件用的 token")
     ap.add_argument("--demo", action="store_true", help="啟動內建模擬流量")
+    ap.add_argument("--demo-scale", type=int, default=1, metavar="N",
+                    help="模擬流量的規模倍數：題目與隊伍數量 ×N（預設 1）")
     ap.add_argument("--verbose", action="store_true", help="印出每個 HTTP 請求")
     args = ap.parse_args()
     cfg = load_config(args)
@@ -500,9 +659,11 @@ def main():
     Handler.view_key = cfg.get("view_key") or ""
     Handler.verbose = args.verbose
 
+    HealthChecker(hub, cfg).start()
+
     if cfg["demo"]:
         import demo
-        threading.Thread(target=demo.run, args=(hub,), daemon=True).start()
+        threading.Thread(target=demo.run, args=(hub, max(1, args.demo_scale)), daemon=True).start()
 
     httpd = Server((cfg["host"], cfg["port"]), Handler)
     shown = "localhost" if cfg["host"] in ("0.0.0.0", "::") else cfg["host"]
