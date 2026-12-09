@@ -12,5 +12,16 @@
   },
   "host_map": {
     "login.ctf.example.com": "Baby Login"
+  },
+  "health": {
+    "interval": 15,
+    "timeout": 4,
+    "fail_after": 2,
+    "slow_ms": 1500,
+    "checks": {
+      "ret2win": "tcp://10.0.0.5:31337",
+      "Baby Login": "https://login.ctf.example.com/",
+      "12": "10.0.0.6:31338"
+    }
   }
 }

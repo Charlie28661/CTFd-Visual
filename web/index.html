@@ -23,6 +23,13 @@
     </div>
 
     <div class="controls">
+      <button type="button" class="health-chip" id="health-chip" hidden>
+        <span class="hc-ico" aria-hidden="true">⚠</span><span id="health-chip-t"></span>
+      </button>
+      <div class="clock" aria-label="現在時間">
+        <time class="clock-t" id="clock-t">--:--:--</time>
+        <span class="clock-d" id="clock-d"></span>
+      </div>
       <div class="menu-wrap">
         <button type="button" class="menu-btn" id="btn-menu" aria-haspopup="true" aria-expanded="false" aria-controls="menu">
           <span>顯示選項</span><span class="caret" aria-hidden="true">▾</span>

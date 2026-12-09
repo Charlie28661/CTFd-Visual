@@ -12,6 +12,7 @@
   const INK = {
     text: '#f0efec', text2: '#c3c2b7', muted: '#898781', grid: '#2c2c2a',
     axis: '#383835', plane: '#0d0d0d', good: '#0ca30c', critical: '#d03b3b',
+    warn: '#e3a52b',
   };
   const FONT = 'system-ui, -apple-system, "Segoe UI", "Microsoft JhengHei", "PingFang TC", sans-serif';
   const GROUP = { view: 'platform', download: 'platform', hint: 'platform', traffic: 'traffic', fail: 'submit', solve: 'submit' };
@@ -86,6 +87,7 @@
     focus: null, pinned: false,
     rps: 0, feedTokens: 5, feedT: 0, tlHover: -1,
     cine: null, cineQueue: [], cineOn: true,     // 首殺特寫
+    health: new Map(),         // 題目 id -> 服務健康 {s: up|slow|down, since, ts, ms?, d?}
   };
   const cam = { x: 0, y: 0, z: 1, r: 0 };        // 流量圖鏡頭：看向 (x, y)，放大 z 倍，畫面旋轉 r 弧度
   const REDUCED_MOTION = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -193,7 +195,55 @@
       c.x = L.cx + L.Ri * Math.cos(c.angle);
       c.y = L.cy + L.Ri * Math.sin(c.angle);
     }
+    // 題目很多時節點縮小，相鄰兩顆最多各佔一半間距，不會疊在一起
+    const spacing = L.Ri * step * Math.max(V.k, 0.6);
+    L.nodeMax = clamp(spacing * 0.46, 1.6, 13);
+    L.nodeBase = Math.min(4, L.nodeMax);
+    pickChalLabels();
   }
+
+  // ---- 擁擠處理 -----------------------------------------------------------------
+  // 題目名稱：放得下就全部顯示；放不下時依重要性挑一部分（服務異常 > 焦點相關 > 熱度），
+  // 挑的時候確保畫面上相鄰標籤之間至少隔一行字高，其餘只畫節點，滑鼠移上去仍看得到名稱。
+  const angDist = (x, y) => { const d = Math.abs(wrapA(x - y)); return d; };
+  function pickChalLabels() {
+    const chals = [...S.chals.values()];
+    const Rl = L.Ri + 17;
+    const need = (L.fs * 1.3) / Rl;                       // 相鄰標籤至少要隔幾弧度（未壓縮時）
+    const scale = (ang) => {                              // 目前視角下，這個角度切線方向的畫面縮放
+      const [dx, dy] = projDir(-Math.sin(ang), Math.cos(ang));
+      return Math.max(0.3, Math.hypot(dx, dy) / cam.z);
+    };
+    let tight = false;
+    for (const c of chals) if (L.step * scale(c.angle) < need) { tight = true; break; }
+    if (!tight) { L.chalLabels = null; return; }
+    const sec = Math.floor(nowS());
+    const prev = L.chalLabels || new Set();
+    const rel = S.cine ? new Set([S.cine.c.id]) : S.focus ? relatedSet(S.focus) : null;
+    const pri = (c) => {
+      let v = c.heat * 10 + c.roll.sum(sec) * 0.2 + c.solves * 0.01;
+      if (prev.has(c.id)) v = v * 1.3 + 2;              // 已顯示的優先保留，避免標籤一直跳
+      if (rel && rel.has(c.id)) v += 1e6;
+      if (isDown(c)) v += 1e7;
+      return v;
+    };
+    const chosen = [];
+    for (const c of chals.map((c) => [pri(c), c]).sort((x, y) => y[0] - x[0]).map((x) => x[1])) {
+      const thr = need / scale(c.angle);
+      if (chosen.every((o) => angDist(o.angle, c.angle) >= thr)) chosen.push(c);
+    }
+    L.chalLabels = new Set(chosen.map((c) => c.id));
+  }
+
+  // 連線太多時只畫最熱的一批，其他的太淡本來就看不出來
+  const MAX_LINKS = 600;
+  function pickLinks() {
+    if (S.links.size <= MAX_LINKS) { L.linkMin = 0; return; }
+    const heats = [...S.links.values()].map((l) => l.heat).sort((a, b) => b - a);
+    L.linkMin = heats[MAX_LINKS - 1];
+  }
+
+  function densityTick() { pickChalLabels(); pickLinks(); }
 
   // ---- 外圈節點（隊伍 / 玩家） ----------------------------------------------
   function getActor(ev) {
@@ -208,7 +258,7 @@
     return a;
   }
 
-  function assignSlot(a) {
+  function assignSlot(a, force) {
     if (a.slot >= 0) return;
     const n = S.slots.length;
     if (!n) return;
@@ -219,9 +269,31 @@
     }
     let stale = null;           // 滿了：換掉最久沒動的
     for (const o of S.slots) if (!stale || o.last < stale.last) stale = o;
-    if (stale && stale.last < a.last - 10) {
-      S.slots[stale.slot] = a; a.slot = stale.slot; stale.slot = -1;
+    if (!(stale && stale.last < a.last - 10) && force) {
+      // 一定要有位置（首殺、「其他」節點）：換掉最近 60 秒最不活躍、也不是目前焦點的那個
+      const sec = Math.floor(nowS());
+      const keep = (o) => o.agg || (S.focus && S.focus.id === o.key) || (S.cine && S.cine.a === o);
+      stale = null;
+      let low = Infinity;
+      for (const o of S.slots) {
+        if (keep(o)) continue;
+        const v = o.roll.sum(sec);
+        if (v < low) { low = v; stale = o; }
+      }
+    } else if (!(stale && stale.last < a.last - 10)) stale = null;
+    if (stale) { S.slots[stale.slot] = a; a.slot = stale.slot; stale.slot = -1; }
+  }
+
+  // 外圈放不下的隊伍 / 玩家：流量合併到同一個「其他」節點，畫面上不會憑空冒出看不見來源的流量
+  function overflowActor() {
+    let o = S.actors.get('O:');
+    if (!o) {
+      o = { key: 'O:', name: '其他', agg: true, members: 0, anon: false, roll: new Rolling(),
+            last: 0, slot: -1, alpha: 0, flash: 0, rate: 0, x: 0, y: 0, ang: 0 };
+      S.actors.set('O:', o);
     }
+    if (o.slot < 0) assignSlot(o, true);
+    return o;
   }
 
   function actorAngle(a) {
@@ -261,28 +333,35 @@
     const c = S.chals.get(ev.cid);
     if (!c || !S.filters[GROUP[ev.type]]) return;
     const sec = Math.floor(ev.ts);
-    const a = getActor(ev);
-    a.last = Math.max(a.last, ev.ts);
-    a.roll.add(sec, ev.count);
+    const who = getActor(ev);               // 真正的隊伍 / 玩家（排行、動態、通知用）
+    who.last = Math.max(who.last, ev.ts);
+    who.roll.add(sec, ev.count);
+    who.lastC = c;
     c.roll.add(sec, ev.count);
-    assignSlot(a);
+    assignSlot(who, live && ev.type === 'solve' && !!ev.fb);   // 首殺的人一定要在圈上，特寫才有地方拍
+    let a = who;                            // 畫面上代表它的節點
+    if (who.slot < 0) {
+      a = overflowActor();
+      a.last = Math.max(a.last, ev.ts);
+      a.roll.add(sec, ev.count);
+    }
     const link = getLink(a, c);
     link.roll.add(sec, ev.count);
     link.last = Math.max(link.last, ev.ts);
     const w = Math.log2(ev.count + 1);
     if (live && !document.hidden) {
       link.heat += w;
-      if (!(ev.type === 'solve' && ev.fb && queueCine(ev, a, c))) spawn(ev, a, c, w);
+      if (!(ev.type === 'solve' && ev.fb && a === who && queueCine(ev, a, c))) spawn(ev, a, c, w, who);
     } else {
       const age = Math.max(0, nowS() - ev.ts);
       link.heat += w * Math.exp(-age / LINK_DECAY);
       c.heat += w * Math.exp(-age / 8);
-      if (live && ev.type === 'solve') toast(ev, a, c);
+      if (live && ev.type === 'solve') toast(ev, who, c);
     }
-    if (live) pushFeed(ev, a, c, false);
+    if (live) pushFeed(ev, who, c, false);
   }
 
-  function spawn(ev, a, c, w) {
+  function spawn(ev, a, c, w, who) {
     a.flash = 1;
     if (S.particles.length > 2400) { c.heat += w; return; }
     const group = GROUP[ev.type];
@@ -290,7 +369,7 @@
     const t = performance.now();
     for (let i = 0; i < n; i++) {
       S.particles.push({
-        a, c, ev, lead: i === 0, w: i === 0 ? w : 0,
+        a, c, ev, who: who || a, lead: i === 0, w: i === 0 ? w : 0,
         t0: t + i * 70 + Math.random() * 120,
         dur: 950 + Math.random() * 450,
         jit: (Math.random() - 0.5) * 0.24,
@@ -309,7 +388,7 @@
       S.effects.push({ kind: 'fail', c, t0: t, dur: 800 });
     } else if (p.ev.type === 'solve') {
       S.effects.push({ kind: 'solve', c, t0: t, dur: p.ev.fb ? 1900 : 1400, big: !!p.ev.fb });
-      toast(p.ev, p.a, c);
+      toast(p.ev, p.who, c);
     }
   }
 
@@ -334,6 +413,7 @@
     document.title = (snap.title || 'CTFd Visual') + ' — 即時題目流量';
     $('demo-badge').hidden = !snap.demo;
     for (const raw of snap.challenges) { setMeta(raw); setTotals(raw); }
+    S.health = new Map(Object.entries(snap.health || {}));
     for (const row of snap.timeline) S.tl.set(row[0], row.slice(1));
     const cutoff = nowS() - 125;
     S.buffer = snap.recent.filter((ev) => ev.ts >= cutoff);
@@ -346,6 +426,7 @@
       if (c && S.filters[GROUP[ev.type]]) pushFeed(ev, getActor(ev), c, true);
     }
     syncModeUi();
+    renderHealth();
     refresh();
   }
 
@@ -364,6 +445,75 @@
     if (changed) registryChanged();
     if (msg.events) msg.events.forEach(onEvent);
     (msg.challenges_full || msg.challenges || []).forEach(setTotals);
+    if (msg.health) onHealth(msg.health);
+  }
+
+  // ---- 題目服務健康 -----------------------------------------------------------
+  const healthOf = (c) => S.health.get(c.id);
+  const isDown = (c) => { const h = S.health.get(c.id); return !!h && h.s === 'down'; };
+
+  function onHealth(map) {
+    const first = !S.health.size;
+    for (const [id, h] of Object.entries(map)) {
+      const prev = S.health.get(id);
+      S.health.set(id, h);
+      const c = S.chals.get(id);
+      if (!c) continue;
+      if (h.s === 'down' && (!prev || prev.s !== 'down')) healthToast(c, h, true);
+      else if (prev && prev.s === 'down' && h.s !== 'down') healthToast(c, prev, false);
+    }
+    if (first) renderLegend();
+    renderHealth();
+    renderRanks();
+  }
+
+  function dur(sec) {
+    sec = Math.max(0, Math.round(sec));
+    if (sec < 60) return `${sec} 秒`;
+    if (sec < 3600) return `${Math.floor(sec / 60)} 分 ${sec % 60} 秒`;
+    return `${Math.floor(sec / 3600)} 小時 ${Math.floor((sec % 3600) / 60)} 分`;
+  }
+
+  function healthText(h) {      // 給排行榜、資訊卡用的一行說明
+    if (!h) return '';
+    if (h.s === 'down') return `服務異常${h.d ? ' · ' + h.d : ''} · 已 ${dur(nowS() - h.since)}`;
+    if (h.s === 'slow') return h.d || `回應慢 ${((h.ms || 0) / 1000).toFixed(1)} 秒`;
+    return h.ms != null ? `服務正常 · ${h.ms} ms` : '服務正常';
+  }
+
+  function healthToast(c, h, down) {
+    const box = $('toasts');
+    const t = el('div', 'toast ' + (down ? 'bad' : 'good'));
+    if (down) {
+      t.append(el('span', 'ico', '⚠'), el('b', '', c.name), el('span', '', '服務異常'));
+      if (h.d) t.append(el('span', 'dim', h.d));
+      Sound.down();
+    } else {
+      t.append(el('span', 'ico', '✓'), el('b', '', c.name), el('span', '', '已恢復'),
+        el('span', 'dim', `中斷 ${dur(nowS() - h.since)}`));
+      Sound.up();
+    }
+    box.append(t);
+    while (box.children.length > 3) box.firstChild.remove();
+    setTimeout(() => { t.classList.add('out'); setTimeout(() => t.remove(), 600); }, down ? 9000 : 5000);
+  }
+
+  function renderHealth() {     // 頂部的「N 題服務異常」提示
+    const chip = $('health-chip');
+    const down = [], slow = [];
+    for (const [id, h] of S.health) {
+      const c = S.chals.get(id);
+      if (!c) continue;
+      if (h.s === 'down') down.push(c); else if (h.s === 'slow') slow.push(c);
+    }
+    const list = down.length ? down : slow;
+    chip.hidden = !list.length;
+    if (!list.length) return;
+    chip.className = 'health-chip ' + (down.length ? 'bad' : 'warn');
+    chip.querySelector('.hc-ico').textContent = down.length ? '⚠' : '◷';
+    $('health-chip-t').textContent = down.length ? `${down.length} 題服務異常` : `${slow.length} 題回應慢`;
+    chip.title = list.map((c) => `${c.name}：${healthText(healthOf(c))}`).join('\n') + '\n（點一下定位到題目）';
+    chip.dataset.id = list[0].id;
   }
 
   function setStatus(cls, text) {
@@ -501,6 +651,7 @@
 
   function arcText(text, r, mid, maxArc) {
     if (V.k < 0.999) {              // 斜看時改成立牌式的水平標籤，才不會被壓扁看不清楚
+      if (ctx.measureText(text).width > maxArc * r * 1.15) return;   // 分類太小放不下就不寫
       billboard(L.cx + r * Math.cos(mid), L.cy + r * Math.sin(mid), () => {
         ctx.textAlign = 'center';
         ctx.fillText(text, 0, 0);
@@ -534,7 +685,7 @@
     return [qx, qy];
   }
 
-  function chalRadius(c) { return 4 + Math.min(9, Math.sqrt(c.heat) * 1.5); }
+  function chalRadius(c) { return Math.min(L.nodeMax || 13, (L.nodeBase || 4) + Math.min(9, Math.sqrt(c.heat) * 1.5)); }
 
   function draw(now, dt) {
     const { cx, cy, Ro, Ri, fs } = L;
@@ -574,8 +725,9 @@
     ctx.lineCap = 'round';
     for (const l of S.links.values()) {
       l.heat *= Math.exp(-dt / LINK_DECAY);
-      if (l.heat < 0.04) continue;
+      if (l.heat < 0.04 || (l.heat < L.linkMin && !(focus && inFocus(focus, l.a.key, l.c.id)))) continue;
       let alpha = Math.min(0.42, 0.06 + l.heat * 0.035);
+      if (l.a.agg) alpha *= 0.45;     // 「其他」合併了很多人的流量，線淡一點才不會蓋過其他人
       if (focus) alpha = inFocus(focus, l.a.key, l.c.id) ? Math.min(0.9, alpha * 2.2 + 0.2) : alpha * 0.1;
       const [qx, qy] = curve(l.a, l.c, 0);
       ctx.strokeStyle = rgba(catColor(l.c.category), alpha);
@@ -650,16 +802,39 @@
           ctx.fillStyle = g;
           ctx.beginPath(); ctx.arc(0, 0, r * 2.6, 0, TAU); ctx.fill();
         }
-        if (!hidden) {
-          ctx.fillStyle = color;
-          ctx.strokeStyle = INK.plane;
+        if (hidden) return;
+        const h = S.health.get(c.id);
+        if (h && h.s === 'down') {           // 服務掛掉：空心紅圈 + 往外擴散的紅色警示環
+          const rr = Math.max(r, 4);
+          for (let j = 0; j < 2; j++) {
+            const ph = ((now / 1400) + j / 2) % 1;
+            ctx.strokeStyle = rgba(INK.critical, 0.85 * (1 - ph));
+            ctx.lineWidth = 1.8;
+            ctx.beginPath(); ctx.arc(0, 0, rr + 2 + ph * 12, 0, TAU); ctx.stroke();
+          }
+          ctx.fillStyle = INK.plane;
+          ctx.strokeStyle = INK.critical;
           ctx.lineWidth = 2;
-          ctx.beginPath(); ctx.arc(0, 0, r, 0, TAU); ctx.fill(); ctx.stroke();
+          ctx.beginPath(); ctx.arc(0, 0, rr, 0, TAU); ctx.fill(); ctx.stroke();
+          return;
+        }
+        ctx.fillStyle = color;
+        ctx.strokeStyle = INK.plane;
+        ctx.lineWidth = r < 4 ? 1 : 2;
+        ctx.beginPath(); ctx.arc(0, 0, r, 0, TAU); ctx.fill(); ctx.stroke();
+        if (h && h.s === 'slow') {           // 回應慢：琥珀色虛線環
+          ctx.setLineDash([3, 3]);
+          ctx.strokeStyle = INK.warn;
+          ctx.lineWidth = 1.5;
+          ctx.beginPath(); ctx.arc(0, 0, r + 4, 0, TAU); ctx.stroke();
+          ctx.setLineDash([]);
         }
       });
       const isFocus = focus && focus.kind !== 'actor' && focus.id === c.id;
-      ctx.fillStyle = isFocus || c.heat > 1.2 ? INK.text : INK.text2;
-      if (chalLabelW > 24) radialText(fit(c.name, chalLabelW), c.angle, Ri, 17);
+      const down = isDown(c);
+      ctx.fillStyle = down ? '#f0a3a3' : isFocus || c.heat > 1.2 ? INK.text : INK.text2;
+      const labeled = !L.chalLabels || L.chalLabels.has(c.id) || isFocus;
+      if (chalLabelW > 24 && labeled) radialText(fit(c.name, chalLabelW), c.angle, Ri, 17);
     }
     ctx.globalAlpha = 1;
 
@@ -672,7 +847,13 @@
       const r = 3 + Math.min(4, Math.sqrt(a.rate) * 0.3) + a.flash * 1.6;
       billboard(a.x, a.y, () => {
         ctx.beginPath(); ctx.arc(0, 0, r, 0, TAU);
-        if (a.anon) {
+        if (a.agg) {                    // 「其他」合併節點：虛線外框
+          ctx.fillStyle = INK.plane; ctx.fill();
+          ctx.setLineDash([2, 2]);
+          ctx.strokeStyle = INK.text2; ctx.lineWidth = 1.5;
+          ctx.beginPath(); ctx.arc(0, 0, r + 2.5, 0, TAU); ctx.stroke();
+          ctx.setLineDash([]);
+        } else if (a.anon) {
           ctx.fillStyle = INK.plane; ctx.fill();
           ctx.strokeStyle = INK.muted; ctx.lineWidth = 1.5; ctx.stroke();
         } else {
@@ -807,6 +988,19 @@
         const t = ac.currentTime + 0.02;
         tone('sine', 880, 880, t, 0.09, 0.15);
         tone('sine', 1320, 1320, t + 0.1, 0.12, 0.12);
+      },
+      // 題目服務掛掉：兩聲往下的提示音；恢復：兩聲往上
+      down() {
+        if (!ready()) return;
+        const t = ac.currentTime + 0.02;
+        tone('triangle', 740, 740, t, 0.16, 0.2);
+        tone('triangle', 494, 494, t + 0.19, 0.3, 0.2);
+      },
+      up() {
+        if (!ready()) return;
+        const t = ac.currentTime + 0.02;
+        tone('sine', 659, 659, t, 0.1, 0.12);
+        tone('sine', 988, 988, t + 0.11, 0.16, 0.12);
       },
       // 首殺警報：雙音警笛，和畫面上的閃爍同步（每 0.27 秒一聲）
       siren(ms) {
@@ -1298,14 +1492,19 @@
     };
 
     const chalOl = $('rank-chals');
-    const chals = [...S.chals.values()]
-      .map((c) => ({ id: c.id, c, v: c.roll.sum(sec) }))
-      .sort((x, y) => y.v - x.v || y.c.total - x.c.total || x.c.name.localeCompare(y.c.name))
+    const chals = [...S.chals.values()]       // 服務掛掉的題目永遠排在最上面，沒流量也看得到
+      .map((c) => ({ id: c.id, c, v: c.roll.sum(sec), down: isDown(c) }))
+      .sort((x, y) => y.down - x.down || y.v - x.v || y.c.total - x.c.total || x.c.name.localeCompare(y.c.name))
       .slice(0, rowsFor(chalOl));
     const cMax = Math.max(1, ...chals.map((x) => x.v));
     syncList(chalOl, chals, 'chal', (li, x) => {
+      const h = healthOf(x.c);
+      const bad = h && h.s !== 'up';
+      li.classList.toggle('down', !!h && h.s === 'down');
+      li.classList.toggle('slow', !!h && h.s === 'slow');
       fillRow(li, x.c.name, x.v, x.v / cMax, catColor(x.c.category),
-        `${x.c.category} · ${x.c.value} 分 · ✓ ${x.c.solves} · ✕ ${x.c.fails}`, false);
+        bad ? (h.s === 'down' ? '⚠ ' : '◷ ') + healthText(h)
+          : `${x.c.category} · ${x.c.value} 分 · ✓ ${x.c.solves} · ✕ ${x.c.fails}`, false);
     });
 
     const best = new Map();       // 每個外圈節點目前最常打的題目
@@ -1319,6 +1518,7 @@
     const all = [];
     for (const a of S.actors.values()) {
       a.rate = a.roll.sum(sec);
+      if (a.agg) continue;      // 「其他」只是畫面上的合併節點，不算進排行
       if (a.rate > 0) { active++; all.push({ id: a.key, a, v: a.rate }); }
     }
     const actorOl = $('rank-actors');
@@ -1326,7 +1526,7 @@
     const actors = all.slice(0, rowsFor(actorOl));
     const aMax = Math.max(1, ...actors.map((x) => x.v));
     syncList(actorOl, actors, 'actor', (li, x) => {
-      const b = best.get(x.a);
+      const b = best.get(x.a) || (x.a.lastC && { c: x.a.lastC });   // 沒在圈上的用最後打的題目
       fillRow(li, x.a.name, x.v, x.v / aMax, b ? catColor(b.c.category) : INK.text2,
         b ? `→ ${b.c.name}` : '', x.a.anon);
     });
@@ -1356,6 +1556,11 @@
       row.append(el('span', 'glyph', glyph), el('span', '', text));
       rows.push(row);
     }
+    if (S.health.size) {
+      const row = el('div', 'row');
+      row.append(el('span', 'glyph down', '◎'), el('span', '', '題目服務異常'));
+      rows.push(row);
+    }
     box.replaceChildren(...rows);
   }
 
@@ -1367,7 +1572,7 @@
     const sw = el('span', 'sw');
     const stats = el('div', 'c-stats');
     const stat = (v, label) => { const d = el('div'); d.append(el('b', '', v), el('span', '', label)); stats.append(d); };
-    let sub, head;
+    let sub, head, health = null;
     const rows = [];
     if (S.focus.kind === 'chal') {
       const c = S.chals.get(S.focus.id);
@@ -1375,6 +1580,7 @@
       sw.style.background = catColor(c.category);
       title.append(sw, el('span', '', c.name));
       sub = `${c.category} · ${c.value} 分`;
+      if (healthOf(c)) health = healthOf(c);
       stat(fmt(c.roll.sum(sec)), '近 60 秒請求');
       stat('✓ ' + c.solves, '解出');
       stat('✕ ' + c.fails, '答錯');
@@ -1385,14 +1591,16 @@
       if (!a) { clearFocus(true); return; }
       if (a.anon) sw.className = 'sw anon'; else sw.style.background = INK.text2;
       title.append(sw, el('span', '', a.name));
-      sub = a.anon ? '尚未對應到帳號的來源 IP' : unitLabel();
+      sub = a.agg ? `外圈放不下的${unitLabel()}，流量合併顯示在這裡` : a.anon ? '尚未對應到帳號的來源 IP' : unitLabel();
       for (const l of S.links.values()) if (l.a === a) rows.push([l.c.name, l.roll.sum(sec)]);
       stat(fmt(a.roll.sum(sec)), '近 60 秒請求');
       stat(String(rows.filter((r) => r[1] > 0).length), '同時在打的題目');
       head = '正在打的題目';
     }
     const list = rows.filter((r) => r[1] > 0).sort((x, y) => y[1] - x[1]).slice(0, 6);
-    const body = [title, el('div', 'c-sub', sub), stats, el('div', 'c-head', head)];
+    const body = [title, el('div', 'c-sub', sub)];
+    if (health) body.push(el('div', 'c-health ' + health.s, healthText(health)));
+    body.push(stats, el('div', 'c-head', head));
     if (!list.length) body.push(el('div', 'c-head', '（近 60 秒沒有活動）'));
     for (const [name, v] of list) {
       const row = el('div', 'c-row');
@@ -1441,6 +1649,13 @@
   // ---- 週期更新 -------------------------------------------------------------
   function maintain() {
     const ns = nowS();
+    const o = S.actors.get('O:');
+    if (o) {                    // 更新「其他 N 隊」的人數
+      let n = 0;
+      for (const a of S.actors.values()) if (!a.agg && a.slot < 0 && ns - a.last < WINDOW) n++;
+      o.members = n;
+      o.name = n ? `其他 ${n} ${unitLabel()}` : '其他';
+    }
     for (const [key, a] of S.actors) {
       const idle = ns - a.last;
       if (a.slot >= 0 && idle > WINDOW + 15) { S.slots[a.slot] = null; a.slot = -1; }
@@ -1462,6 +1677,20 @@
     }
     S.rps = sum / 5;
     $('t-rps').textContent = S.rps >= 10 ? fmt(S.rps) : S.rps.toFixed(1);
+  }
+
+  // 右上角的現在時間（以伺服器時間為準，和事件時間戳一致）
+  const clockFmt = new Intl.DateTimeFormat('zh-TW', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+  const dateFmt = new Intl.DateTimeFormat('zh-TW', { month: 'numeric', day: 'numeric', weekday: 'short' });
+  let clockLast = '';
+  function tickClock() {
+    const d = new Date(nowS() * 1000);
+    const t = clockFmt.format(d);
+    if (t === clockLast) return;
+    clockLast = t;
+    $('clock-t').textContent = t;
+    $('clock-t').dateTime = d.toISOString();
+    $('clock-d').textContent = dateFmt.format(d);
   }
 
   function refresh() {
@@ -1489,6 +1718,10 @@
         rebuild();
       });
     }
+    $('health-chip').addEventListener('click', () => {
+      const id = $('health-chip').dataset.id;
+      if (id && S.chals.has(id)) setFocus('chal', id, true);
+    });
     // 顯示選項下拉選單：點按鈕開關，點選單外面或按 Esc 關閉；勾選項目時保持開啟方便連續調整
     const menuBtn = $('btn-menu'), menu = $('menu');
     const setMenu = (open) => {
@@ -1636,8 +1869,9 @@
   renderLegend();
   syncModeUi();
   $('empty').hidden = false;
+  tickClock();
   setInterval(() => { maintain(); renderRanks(); }, 1000);
-  setInterval(() => { updateRps(); renderCard(); drawTimeline(); }, 250);
+  setInterval(() => { updateRps(); renderCard(); drawTimeline(); tickClock(); densityTick(); }, 250);
   connect();
   requestAnimationFrame(frame);
 })();

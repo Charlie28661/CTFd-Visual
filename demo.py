@@ -3,6 +3,7 @@
 刻意走和真實收集器一樣的路徑：
   - 平台事件（瀏覽 / 下載 / 提示 / 提交）帶使用者資訊，像 CTFd 外掛送來的
   - 題目連線事件只帶 IP + port，像封包監聽器送來的，由伺服器用 IP 對回使用者
+  - 題目服務健康狀態走 ingest 的 "health" 欄位，偶爾讓某題「掛掉」或「變慢」一陣子
 """
 import random
 import time
@@ -37,10 +38,20 @@ HANDLES = ["alice", "bob", "carol", "dave", "eve", "frank", "grace", "heidi", "i
            "xavier", "yvonne", "zoe", "kuro", "shiro", "neko", "inu", "tako", "ika", "ebi", "uni"]
 
 
-def run(hub):
+def scaled(scale):
+    """--demo-scale：把題目和隊伍複製成 N 倍，用來測試大型比賽時畫面會不會擠在一起。"""
+    challenges, teams = list(CHALLENGES), list(TEAMS)
+    for k in range(2, scale + 1):
+        challenges += [(f"{name} {k}", cat, value, svc) for name, cat, value, svc in CHALLENGES]
+        teams += [f"{team} {k}" for team in TEAMS]
+    return challenges, teams
+
+
+def run(hub, scale=1):
     rng = random.Random()
+    challenges, teams = scaled(scale)
     chals = []
-    for i, (name, cat, value, svc) in enumerate(CHALLENGES, start=1):
+    for i, (name, cat, value, svc) in enumerate(challenges, start=1):
         port = 30000 + i if svc else None
         chals.append({"id": i, "name": name, "category": cat, "value": value, "port": port})
         if port:
@@ -53,12 +64,12 @@ def run(hub):
 
     users = []
     uid = 0
-    for t, team in enumerate(TEAMS):
+    for t, team in enumerate(teams):
         for m in range(rng.randint(2, 4)):
             uid += 1
             users.append({
                 "id": uid, "name": f"{rng.choice(HANDLES)}{uid:02d}", "team": team,
-                "ip": f"10.{20 + t}.{rng.randint(0, 3)}.{10 + m}",
+                "ip": f"10.{20 + t // 8}.{(t % 8) * 4 + rng.randint(0, 3)}.{10 + m}",
                 "focus": rng.choices(chals, weights)[0],
                 "active": rng.random() < 0.6, "rate": rng.uniform(0.2, 0.7),
                 "burst_until": 0.0,
@@ -79,6 +90,38 @@ def run(hub):
     hub.ingest({"events": [{"type": "seen", "ip": u["ip"],
                             "user": {"id": u["id"], "name": u["name"], "team": u["team"]}}
                            for u in users]})
+
+    services = [c for c in chals if c["port"]]
+    port_owner = {c["port"]: c["id"] for c in services}
+    outage = {}                         # 題目 id -> (狀態, 結束時間, 說明)
+    next_outage = time.time() + 20      # 啟動 20 秒後第一次出狀況，之後每 45～90 秒一次
+    next_health = 0.0
+
+    def report_health(now):
+        nonlocal next_outage
+        if now >= next_outage:
+            pool = [c for c in services if c["id"] not in outage]
+            if pool:
+                c = rng.choice(pool)
+                status = "down" if rng.random() < 0.7 else "slow"
+                outage[c["id"]] = (status, now + rng.uniform(20, 40),
+                                   rng.choice(["拒絕連線", "逾時", "HTTP 502"]))
+            next_outage = now + rng.uniform(45, 90)
+        reports = []
+        for c in services:
+            o = outage.get(c["id"])
+            if o and now > o[1]:
+                del outage[c["id"]]
+                o = None
+            if o is None:
+                reports.append({"challenge_id": c["id"], "status": "up", "latency_ms": rng.randint(8, 120)})
+            elif o[0] == "slow":
+                ms = rng.randint(1800, 4200)
+                reports.append({"challenge_id": c["id"], "status": "slow", "latency_ms": ms,
+                                "detail": f"回應 {ms / 1000:.1f} 秒"})
+            else:
+                reports.append({"challenge_id": c["id"], "status": "down", "detail": o[2]})
+        hub.ingest({"health": reports})
 
     dt = 0.1
     while True:
@@ -132,8 +175,16 @@ def run(hub):
             c = rng.choice([c for c in chals if c["port"]])
             events.append({"type": "traffic", "ip": rng.choice(strangers), "port": c["port"],
                            "count": rng.randint(1, 8)})
+        # 掛掉的題目大部分連線都連不上，流量會明顯變少
+        events = [ev for ev in events
+                  if not (ev.get("port") in port_owner
+                          and outage.get(port_owner[ev["port"]], ("up",))[0] == "down"
+                          and rng.random() < 0.85)]
         if events:
             hub.ingest({"events": events})
+        if now >= next_health:
+            next_health = now + 5
+            report_health(now)
         # 大部分題目都被解過之後重開一輪，讓 demo 一直看得到首殺特寫
         if len(blooded) >= len(chals) * 0.6:
             solved.clear()
